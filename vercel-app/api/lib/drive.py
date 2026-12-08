@@ -16,9 +16,17 @@ from googleapiclient.http import MediaIoBaseUpload
 from .credentials import get_drive_credentials, DRIVE_INPUT_FOLDER_ID, DRIVE_OUTPUT_FOLDER_ID
 
 
+_SVC = None
+
+
 def _build_service():
+    """Reuse the Drive client on a warm function. Building it fetches the API description."""
+    global _SVC
+    if _SVC is not None:
+        return _SVC
     creds = get_drive_credentials()
-    return build("drive", "v3", credentials=creds, cache_discovery=False)
+    _SVC = build("drive", "v3", credentials=creds, cache_discovery=False)
+    return _SVC
 
 
 def _is_transient(error: Exception) -> bool:

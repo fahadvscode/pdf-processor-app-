@@ -168,13 +168,25 @@ def _apply_watermark(page: fitz.Page, text: str, opacity: float, angle_deg: floa
     tw.write_text(page, color=(0, 0, 0), opacity=max(0.0, min(1.0, float(opacity))), overlay=True, morph=morph)
 
 
+_FOOTER_SIZE: dict = {}
+
+
+def _footer_pixel_size(footer_png: bytes) -> Tuple[int, int]:
+    key = (len(footer_png), footer_png[:24])
+    size = _FOOTER_SIZE.get(key)
+    if size is None:
+        with Image.open(io.BytesIO(footer_png)) as im:
+            size = im.size
+        _FOOTER_SIZE[key] = size
+    return size
+
+
 def _insert_footer(page: fitz.Page, footer_png: Optional[bytes]):
     if not footer_png:
         return
     try:
         pw, ph = page.rect.width, page.rect.height
-        with Image.open(io.BytesIO(footer_png)) as im:
-            iw, ih = im.size
+        iw, ih = _footer_pixel_size(footer_png)
         scale = pw / float(iw)
         th = ih * scale
         rect = fitz.Rect(0, ph - th, pw, ph)
@@ -454,14 +466,21 @@ def _stamp_pdf(
             _apply_watermark(page, watermark_text, WATERMARK_OPACITY, WATERMARK_ANGLE_DEGREES)
             if include_footer:
                 _insert_footer(page, footer_png)
-            # Drop decoded images and fonts MuPDF cached for this page.
-            fitz.TOOLS.store_shrink(100)
-            if (page_num + 1) % 10 == 0:
+            # Trim the decoded-image cache occasionally. Clearing it on every
+            # page forces the footer to be decoded again for the next page.
+            if (page_num + 1) % 25 == 0:
+                fitz.TOOLS.store_shrink(50)
                 gc.collect()
-        # deflate=True recompresses every stream and is what runs a floorplan
-        # package past the server's memory limit. Copy streams as they are.
-        # garbage=1 only when something was removed, so it is not left behind.
-        return doc.tobytes(garbage=1 if (whiteouts or removed) else 0, deflate=False)
+        # Recompressing a large package is what blows the memory cap. Modest
+        # files can be compressed; content streams only, images stay as they are.
+        rewrite = bool(whiteouts or removed)
+        deflate = (not rewrite) and len(data) <= 25_000_000
+        return doc.tobytes(
+            garbage=1 if rewrite else 0,
+            deflate=deflate,
+            deflate_images=False,
+            deflate_fonts=False,
+        )
     finally:
         doc.close()
         del doc
@@ -625,19 +644,16 @@ def process_pdf_bytes(
     if include_footer and not footer_png:
         logger.error("Footer image could not be loaded")
 
-    source = data
-    if not _probe_pdf(source):
-        logger.warning("PDF failed to open cleanly, repairing first")
-        source = _repair_pdf(data)
-
+    # Open the file once. A separate readability scan was a second full read
+    # of packages that are hundreds of megabytes.
     try:
-        result = _stamp_pdf(source, watermark_text, footer_png, include_footer, whiteouts, delete_pages)
+        result = _stamp_pdf(data, watermark_text, footer_png, include_footer, whiteouts, delete_pages)
     except Exception as exc:
-        if source is not data or not _needs_repair(exc):
+        if not _needs_repair(exc):
             raise
-        logger.warning("Stamp failed on original PDF (%s), repairing and retrying", exc)
-        source = _repair_pdf(data)
-        result = _stamp_pdf(source, watermark_text, footer_png, include_footer, whiteouts, delete_pages)
+        logger.warning("Stamp failed (%s), repairing and retrying", exc)
+        repaired = _repair_pdf(data)
+        result = _stamp_pdf(repaired, watermark_text, footer_png, include_footer, whiteouts, delete_pages)
     finally:
         footer_png = None
         gc.collect()

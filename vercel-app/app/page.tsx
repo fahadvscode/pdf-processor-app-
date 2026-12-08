@@ -45,6 +45,7 @@ type ProcessResult = {
   pages_removed?: number;
   files_kept?: string[];
   error?: string;
+  results?: ProcessResult[];
 };
 
 /* ------------------------------------------------------------------ */
@@ -96,7 +97,10 @@ async function processWithRetry(build: () => Promise<FormData>, attempts = 3): P
           status,
         );
       }
-      if (!res.ok) throw new HttpError(json.error || `HTTP ${status}`, status);
+      if (!res.ok) {
+        if (Array.isArray(json.results) && json.results.length) return json as ProcessResult;
+        throw new HttpError(json.error || `HTTP ${status}`, status);
+      }
       return json as ProcessResult;
     } catch (e) {
       lastError = e;
@@ -375,55 +379,70 @@ export default function Home() {
       return pending;
     };
 
-    // Brandings run side by side; files within one branding stay in order so
-    // "replace existing" clears the folder before that branding's first upload.
-    const runBranding = async (branding: Branding) => {
-      const shouldReplace = replaceAll || !!replaceMap[branding.id];
-      for (let i = 0; i < files.length; i++) {
-        const file = files[i];
-        const key = fileKey(file);
-        const edit = edits[key] || NO_EDITS;
-        const label = `${branding.name} — ${file.sourceName || file.name}`;
-        active.set(branding.id, label);
-        showStatus();
-        try {
-          const build = async () => {
-            const form = new FormData();
-            form.append("project_name", selectedProject.name);
-            form.append("branding_name", branding.name);
-            form.append("file_type", selectedType);
-            form.append("include_footer", includeFooter ? "1" : "0");
-            form.append("replace_existing", shouldReplace && i === 0 ? "1" : "0");
-            form.append("whiteouts", JSON.stringify(edit.boxes));
-            form.append("delete_pages", JSON.stringify(edit.deletedPages));
-            if (file.size > DIRECT_UPLOAD_LIMIT) {
-              active.set(branding.id, `Uploading ${file.sourceName || file.name}…`);
-              showStatus();
-              form.append("blob_url", await blobFor(file, key));
-              form.append("file_name", file.name);
-              form.append("delete_blob", "0");
-              active.set(branding.id, label);
-              showStatus();
-            } else {
-              form.append("file", file);
-            }
-            return form;
-          };
-          const result = await processWithRetry(build);
-          collected.push({ ...result, file_name: result.file_name || file.name });
-        } catch (e: any) {
-          collected.push({ branding_name: branding.name, file_name: file.sourceName || file.name, error: e.message });
+    // One request per file covers every branding, so a large PDF is downloaded
+    // once. Small files run a few at a time. A big file runs alone so it gets
+    // the whole memory budget instead of three copies competing.
+    const brandingNames = selectedBrandings.map((b) => b.name);
+    const concurrency = files.some((f) => f.size > 8_000_000) ? 1 : Math.min(3, files.length);
+
+    const runFile = async (file: UploadFile, index: number) => {
+      const key = fileKey(file);
+      const edit = edits[key] || NO_EDITS;
+      const label = file.sourceName || file.name;
+      const replaceNames =
+        index === 0 ? selectedBrandings.filter((b) => replaceAll || replaceMap[b.id]).map((b) => b.name) : [];
+      active.set(key, label);
+      showStatus();
+      try {
+        const build = async () => {
+          const form = new FormData();
+          form.append("project_name", selectedProject.name);
+          form.append("branding_name", brandingNames[0] || "");
+          form.append("branding_names", JSON.stringify(brandingNames));
+          form.append("replace_brandings", JSON.stringify(replaceNames));
+          form.append("file_type", selectedType);
+          form.append("include_footer", includeFooter ? "1" : "0");
+          form.append("whiteouts", JSON.stringify(edit.boxes));
+          form.append("delete_pages", JSON.stringify(edit.deletedPages));
+          if (file.size > DIRECT_UPLOAD_LIMIT) {
+            active.set(key, `Uploading ${label}…`);
+            showStatus();
+            form.append("blob_url", await blobFor(file, key));
+            form.append("file_name", file.name);
+            form.append("delete_blob", "0");
+            active.set(key, `${label} — ${brandingNames.length} branding(s)`);
+            showStatus();
+          } else {
+            form.append("file", file);
+          }
+          return form;
+        };
+        const result = await processWithRetry(build);
+        const rows = result.results?.length ? result.results : [result];
+        for (const row of rows) {
+          collected.push({ ...row, file_name: row.file_name || label });
         }
-        done++;
-        setProgress(done / total);
-        showStatus();
+      } catch (e: any) {
+        for (const name of brandingNames) {
+          collected.push({ branding_name: name, file_name: label, error: e.message });
+        }
       }
-      active.delete(branding.id);
+      done += brandingNames.length;
+      setProgress(done / total);
+      active.delete(key);
       showStatus();
     };
 
     try {
-      await Promise.all(selectedBrandings.map(runBranding));
+      let next = 0;
+      const worker = async () => {
+        for (;;) {
+          const index = next++;
+          if (index >= files.length) return;
+          await runFile(files[index], index);
+        }
+      };
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
       const order = new Map(selectedBrandings.map((b, i) => [b.name, i]));
       collected.sort((a, b) => (order.get(a.branding_name) ?? 0) - (order.get(b.branding_name) ?? 0));
       setResults(collected);
