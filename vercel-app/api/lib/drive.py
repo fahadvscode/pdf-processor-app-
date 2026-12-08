@@ -42,17 +42,23 @@ def _is_transient(error: Exception) -> bool:
             "temporarily unavailable",
             "deadline exceeded",
             "bad status line",
+            "record layer failure",
         ]
     )
 
 
 def _retry(fn, description: str, retries: int = 3, backoff: float = 1.5):
+    global _SVC
     last = None
     for attempt in range(1, retries + 1):
         try:
             return fn()
         except Exception as e:
             last = e
+            # A dropped SSL socket stays inside the cached client. Drop it
+            # so the next attempt opens a new connection.
+            if _is_transient(e):
+                _SVC = None
             if not _is_transient(e) or attempt == retries:
                 break
             time.sleep(backoff ** attempt)
@@ -150,7 +156,7 @@ def get_file_types(branding_id: str) -> List[str]:
 
 def find_or_create_folder(svc, parent_id: str, name: str) -> str:
     res = _retry(
-        lambda: svc.files().list(
+        lambda: _build_service().files().list(
             q=f"name='{name}' and '{parent_id}' in parents and trashed=false and mimeType='application/vnd.google-apps.folder'",
             fields="files(id)",
             pageSize=1,
@@ -162,7 +168,7 @@ def find_or_create_folder(svc, parent_id: str, name: str) -> str:
         return files[0]["id"]
     meta = {"name": name, "mimeType": "application/vnd.google-apps.folder", "parents": [parent_id]}
     folder = _retry(
-        lambda: svc.files().create(body=meta, fields="id").execute(),
+        lambda: _build_service().files().create(body=meta, fields="id").execute(),
         f"create folder '{name}'",
     )
     return folder["id"]
@@ -179,7 +185,7 @@ def list_files_in_folder(svc, folder_id: str) -> List[Dict]:
         }
         if page_token:
             params["pageToken"] = page_token
-        res = _retry(lambda p=params: svc.files().list(**p).execute(), "list files")
+        res = _retry(lambda p=params: _build_service().files().list(**p).execute(), "list files")
         files.extend(res.get("files", []))
         page_token = res.get("nextPageToken")
         if not page_token:
@@ -208,7 +214,7 @@ def trash_files(svc, folder_id: str) -> Dict:
         name = f.get("name", fid)
         try:
             _retry(
-                lambda fid=fid: svc.files().update(fileId=fid, body={"trashed": True}).execute(),
+                lambda fid=fid: _build_service().files().update(fileId=fid, body={"trashed": True}).execute(),
                 f"trash '{name}'",
             )
             deleted.append(name)
@@ -224,11 +230,14 @@ def resolve_destination(project_name: str, branding_name: str, file_type: str):
     svc = _build_service()
     project_folder = find_or_create_folder(svc, DRIVE_OUTPUT_FOLDER_ID, project_name)
     branding_folder = find_or_create_folder(svc, project_folder, branding_name)
-    res = svc.files().list(
-        q=f"'{branding_folder}' in parents and trashed=false and mimeType='application/vnd.google-apps.folder'",
-        fields="files(id, name)",
-        pageSize=10,
-    ).execute()
+    res = _retry(
+        lambda: _build_service().files().list(
+            q=f"'{branding_folder}' in parents and trashed=false and mimeType='application/vnd.google-apps.folder'",
+            fields="files(id, name)",
+            pageSize=10,
+        ).execute(),
+        "list branding folders",
+    )
     project_name_folder = None
     clean_project_name = None
     for folder in res.get("files", []):
@@ -274,7 +283,9 @@ def upload_bytes(svc, data: bytes, file_name: str, folder_id: str) -> Dict:
 
     def create():
         media = MediaIoBaseUpload(io.BytesIO(data), mimetype="application/pdf", resumable=True)
-        return svc.files().create(body=meta, media_body=media, fields="id, name, webViewLink, size").execute()
+        return _build_service().files().create(
+            body=meta, media_body=media, fields="id, name, webViewLink, size"
+        ).execute()
 
     uploaded = _retry(create, f"upload '{file_name}'")
     return {

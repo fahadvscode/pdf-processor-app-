@@ -383,23 +383,6 @@ def _delete_pages(doc: fitz.Document, pages: List[int]) -> int:
     return len(drop)
 
 
-def _page_images_are_huge(page: fitz.Page) -> bool:
-    """Pixel redaction decodes the whole image. Skip that on sheet-sized scans."""
-    try:
-        doc = page.parent
-        for img in page.get_images(full=True) or []:
-            xref = img[0]
-            width = doc.xref_get_key(xref, "Width")
-            height = doc.xref_get_key(xref, "Height")
-            w = int(width[1]) if width and width[0] == "int" else 0
-            h = int(height[1]) if height and height[0] == "int" else 0
-            if w * h > 16_000_000:
-                return True
-    except Exception:
-        return False
-    return False
-
-
 def _apply_whiteouts(doc: fitz.Document, whiteouts: List[dict]) -> int:
     by_page = {}
     for box in whiteouts:
@@ -420,22 +403,20 @@ def _apply_whiteouts(doc: fitz.Document, whiteouts: List[dict]) -> int:
                 visible.y0 + b["y1"] * visible.height,
             )
             rects.append(shown * page.derotation_matrix)
-        try:
-            for rect in rects:
-                page.add_redact_annot(rect, fill=(1, 1, 1))
-            image_mode = (
-                fitz.PDF_REDACT_IMAGE_NONE
-                if _page_images_are_huge(page)
-                else fitz.PDF_REDACT_IMAGE_PIXELS
-            )
-            page.apply_redactions(
-                images=image_mode,
-                graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED,
-            )
-        except Exception as exc:
-            logger.warning("Redaction failed on page %s, covering instead: %s", pno + 1, exc)
-            for annot in list(page.annots(types=[fitz.PDF_ANNOT_REDACT]) or []):
-                page.delete_annot(annot)
+        # Rewriting images and line art is what crashes the PDF engine and
+        # blows past the memory cap. Remove text, then paint white on top.
+        if os.environ.get("PDF_SAFE_WHITEOUT") != "1":
+            try:
+                for rect in rects:
+                    page.add_redact_annot(rect, fill=(1, 1, 1))
+                page.apply_redactions(
+                    images=fitz.PDF_REDACT_IMAGE_NONE,
+                    graphics=fitz.PDF_REDACT_LINE_ART_NONE,
+                )
+            except Exception as exc:
+                logger.warning("Redaction failed on page %s, covering instead: %s", pno + 1, exc)
+                for annot in list(page.annots(types=[fitz.PDF_ANNOT_REDACT]) or []):
+                    page.delete_annot(annot)
         # A white box on top guarantees the area is blank even if the
         # underlying content could not be removed.
         for rect in rects:
@@ -627,6 +608,62 @@ def image_bytes_to_pdf(data: bytes) -> bytes:
 # ---------------------------------------------------------------------------
 # Main entry point
 # ---------------------------------------------------------------------------
+def _run_stamp_child(data: bytes, job: dict, safe: bool) -> bytes:
+    """Stamp in a child process. A native crash then fails this file, not the server."""
+    import json
+    import subprocess
+    import tempfile
+
+    api_dir = str(Path(__file__).resolve().parent.parent)
+    worker = str(Path(__file__).resolve().parent / "stamp_worker.py")
+    with tempfile.TemporaryDirectory(prefix="stamp-") as folder:
+        src = os.path.join(folder, "in.pdf")
+        dst = os.path.join(folder, "out.pdf")
+        with open(src, "wb") as handle:
+            handle.write(data)
+        payload = dict(job)
+        payload.update({"src": src, "dst": dst, "api_dir": api_dir, "safe": safe})
+        proc = subprocess.run(
+            [sys.executable, worker, json.dumps(payload)],
+            capture_output=True,
+            timeout=300,
+            env=os.environ.copy(),
+        )
+        if proc.returncode == 0 and os.path.isfile(dst):
+            with open(dst, "rb") as handle:
+                return handle.read()
+        err = (proc.stderr or b"").decode("utf-8", "replace").strip()
+        crashed = proc.returncode in (139, -11, 245) or proc.returncode < 0
+        if crashed:
+            raise MemoryError("native crash")
+        raise RuntimeError(err[-400] or f"Processing failed ({proc.returncode})")
+
+
+def _stamp_isolated(
+    data: bytes,
+    project_folder_path: str,
+    include_footer: bool,
+    whiteouts: Optional[List[dict]],
+    delete_pages: Optional[List[int]],
+) -> bytes:
+    job = {
+        "path": project_folder_path,
+        "footer": include_footer,
+        "whiteouts": whiteouts or [],
+        "delete_pages": delete_pages or [],
+    }
+    try:
+        return _run_stamp_child(data, job, safe=False)
+    except MemoryError:
+        logger.warning("PDF engine crashed; retrying with cover-only white-out")
+        try:
+            return _run_stamp_child(data, job, safe=True)
+        except MemoryError:
+            raise RuntimeError(
+                "This PDF crashed the processor. Export it again from the original program and retry."
+            )
+
+
 def process_pdf_bytes(
     data: bytes,
     project_folder_path: str = "",
@@ -635,6 +672,19 @@ def process_pdf_bytes(
     delete_pages: Optional[List[int]] = None,
 ) -> bytes:
     """White out requested areas, drop deleted pages, then add watermark (and optional footer) to every page."""
+    # Files this size fit in a child process. A crash there comes back as an
+    # error instead of killing the server, which the page was calling "out of memory".
+    if os.environ.get("PDF_STAMP_WORKER") != "1" and len(data) <= 32_000_000:
+        try:
+            stamped = _stamp_isolated(data, project_folder_path, include_footer, whiteouts, delete_pages)
+            logger.info("Processed %.1f MB in a separate step", len(data) / 1e6)
+            return stamped
+        except Exception as exc:
+            if "No space left" in str(exc) or isinstance(exc, OSError):
+                logger.warning("Child stamp unavailable (%s); stamping in-process", exc)
+            else:
+                raise
+
     start = time.time()
     if not data:
         raise ValueError("Uploaded file was empty")

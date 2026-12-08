@@ -89,11 +89,15 @@ async function processWithRetry(build: () => Promise<FormData>, attempts = 3): P
         json = text ? JSON.parse(text) : {};
       } catch {
         const flat = text.replace(/\s+/g, " ").trim();
-        const crashed = flat.startsWith("<!DOCTYPE") || flat.startsWith("<html") || flat.includes("Internal Server Error");
+        const page = flat.startsWith("<!DOCTYPE") || flat.startsWith("<html") || flat.includes("Internal Server Error");
+        const low = flat.toLowerCase();
+        const outOfMemory = low.includes("out of available memory") || low.includes("out of memory");
         throw new HttpError(
-          crashed
+          page && outOfMemory
             ? "The server ran out of memory on this file. Try it again. If it still fails, split the PDF into smaller parts."
-            : flat.slice(0, 240) || `HTTP ${status}`,
+            : page
+              ? "This file crashed the processor. Try it once more. If it keeps failing, export the PDF again from the original program."
+              : flat.slice(0, 240) || `HTTP ${status}`,
           status,
         );
       }
