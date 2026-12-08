@@ -87,7 +87,14 @@ async function processWithRetry(build: () => Promise<FormData>, attempts = 3): P
       try {
         json = text ? JSON.parse(text) : {};
       } catch {
-        throw new HttpError(text.replace(/\s+/g, " ").trim().slice(0, 240) || `HTTP ${status}`, status);
+        const flat = text.replace(/\s+/g, " ").trim();
+        const crashed = flat.startsWith("<!DOCTYPE") || flat.startsWith("<html") || flat.includes("Internal Server Error");
+        throw new HttpError(
+          crashed
+            ? "The server ran out of memory on this file. Try it again. If it still fails, split the PDF into smaller parts."
+            : flat.slice(0, 240) || `HTTP ${status}`,
+          status,
+        );
       }
       if (!res.ok) throw new HttpError(json.error || `HTTP ${status}`, status);
       return json as ProcessResult;

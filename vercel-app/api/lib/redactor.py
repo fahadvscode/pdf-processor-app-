@@ -211,11 +211,12 @@ def _probe_pdf(data: bytes) -> bool:
     try:
         if doc.page_count < 1:
             return False
+        # Reading page.rect is enough. get_contents() decompresses every
+        # stream, which runs a large floorplan package out of memory.
         for i in range(doc.page_count):
             page = doc[i]
             if page.rect.width <= 0 or page.rect.height <= 0:
                 return False
-            page.get_contents()
         return True
     except Exception:
         return False
@@ -370,6 +371,23 @@ def _delete_pages(doc: fitz.Document, pages: List[int]) -> int:
     return len(drop)
 
 
+def _page_images_are_huge(page: fitz.Page) -> bool:
+    """Pixel redaction decodes the whole image. Skip that on sheet-sized scans."""
+    try:
+        doc = page.parent
+        for img in page.get_images(full=True) or []:
+            xref = img[0]
+            width = doc.xref_get_key(xref, "Width")
+            height = doc.xref_get_key(xref, "Height")
+            w = int(width[1]) if width and width[0] == "int" else 0
+            h = int(height[1]) if height and height[0] == "int" else 0
+            if w * h > 16_000_000:
+                return True
+    except Exception:
+        return False
+    return False
+
+
 def _apply_whiteouts(doc: fitz.Document, whiteouts: List[dict]) -> int:
     by_page = {}
     for box in whiteouts:
@@ -393,8 +411,13 @@ def _apply_whiteouts(doc: fitz.Document, whiteouts: List[dict]) -> int:
         try:
             for rect in rects:
                 page.add_redact_annot(rect, fill=(1, 1, 1))
+            image_mode = (
+                fitz.PDF_REDACT_IMAGE_NONE
+                if _page_images_are_huge(page)
+                else fitz.PDF_REDACT_IMAGE_PIXELS
+            )
             page.apply_redactions(
-                images=fitz.PDF_REDACT_IMAGE_PIXELS,
+                images=image_mode,
                 graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED,
             )
         except Exception as exc:
@@ -431,11 +454,14 @@ def _stamp_pdf(
             _apply_watermark(page, watermark_text, WATERMARK_OPACITY, WATERMARK_ANGLE_DEGREES)
             if include_footer:
                 _insert_footer(page, footer_png)
+            # Drop decoded images and fonts MuPDF cached for this page.
+            fitz.TOOLS.store_shrink(100)
             if (page_num + 1) % 10 == 0:
                 gc.collect()
-        # garbage=1 drops what a white-out or page deletion removed, so it isn't
-        # left hidden in the file. Otherwise streams are copied as they are.
-        return doc.tobytes(garbage=1 if (whiteouts or removed) else 0, deflate=True)
+        # deflate=True recompresses every stream and is what runs a floorplan
+        # package past the server's memory limit. Copy streams as they are.
+        # garbage=1 only when something was removed, so it is not left behind.
+        return doc.tobytes(garbage=1 if (whiteouts or removed) else 0, deflate=False)
     finally:
         doc.close()
         del doc
