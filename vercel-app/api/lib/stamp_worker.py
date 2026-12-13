@@ -5,7 +5,24 @@ error, or retries with the white boxes painted on top and nothing rewritten.
 """
 import json
 import os
+import signal
 import sys
+
+
+def _die_clean(signum, _frame):
+    """Heap aborts and MuPDF faults must not arrive as SIGABRT.
+
+    The server treats a signal death as a failed request and never gets to
+    read the output or try another stamper.
+    """
+    os._exit(1 if signum else 1)
+
+
+signal.signal(signal.SIGABRT, _die_clean)
+try:
+    signal.signal(signal.SIGSEGV, _die_clean)
+except Exception:
+    pass
 
 
 def main() -> None:

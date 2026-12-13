@@ -650,6 +650,117 @@ def image_bytes_to_pdf(data: bytes) -> bytes:
 
 
 # ---------------------------------------------------------------------------
+# Backup stamper. Used when MuPDF aborts on a file. No MuPDF in this path.
+# ---------------------------------------------------------------------------
+def _overlay_pdf(width: float, height: float, lines: List[str], boxes: List[dict], footer_png: Optional[bytes]) -> bytes:
+    from reportlab.pdfgen import canvas
+    from reportlab.lib.colors import Color, white
+    from reportlab.lib.utils import ImageReader
+
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=(width, height))
+    c.setFillColor(white)
+    for box in boxes:
+        x = box["x0"] * width
+        y = (1.0 - box["y1"]) * height
+        c.rect(
+            x,
+            y,
+            max(0.0, box["x1"] - box["x0"]) * width,
+            max(0.0, box["y1"] - box["y0"]) * height,
+            fill=1,
+            stroke=0,
+        )
+    if footer_png:
+        try:
+            iw, ih = _footer_pixel_size(footer_png)
+            th = ih * (width / float(iw)) if iw else 0
+            if th > 0:
+                c.rect(0, 0, width, th, fill=1, stroke=0)
+                c.drawImage(
+                    ImageReader(io.BytesIO(footer_png)),
+                    0,
+                    0,
+                    width=width,
+                    height=th,
+                    preserveAspectRatio=True,
+                    mask="auto",
+                    anchor="s",
+                )
+        except Exception as exc:
+            logger.warning("Backup footer skipped: %s", exc)
+    if lines:
+        fontsize = max(24.0, min(width, height) * float(WATERMARK_FONT_FRACTION_OF_MIN_SIDE))
+        c.saveState()
+        c.setFillColor(Color(0, 0, 0, alpha=WATERMARK_OPACITY))
+        c.translate(width / 2.0, height / 2.0)
+        c.rotate(WATERMARK_ANGLE_DEGREES)
+        c.setFont("Helvetica-Bold", fontsize)
+        line_height = fontsize * 1.2
+        y = ((len(lines) - 1) * line_height) / 2.0
+        for line in lines:
+            c.drawCentredString(0, y, line)
+            y -= line_height
+        c.restoreState()
+    c.save()
+    return buf.getvalue()
+
+
+def _stamp_without_mupdf(
+    data: bytes,
+    project_folder_path: str,
+    include_footer: bool,
+    whiteouts: Optional[List[dict]],
+    delete_pages: Optional[List[int]],
+) -> bytes:
+    """Watermark, footer, white boxes and page deletes without MuPDF."""
+    from pypdf import PdfReader, PdfWriter
+
+    watermark_text, footer_url = _get_branding_config(project_folder_path)
+    footer_png = _load_footer_bytes(watermark_text, footer_url) if include_footer else None
+    lines = _watermark_lines(watermark_text)
+    drop = set(delete_pages or [])
+    boxes_by_page: dict = {}
+    for box in whiteouts or []:
+        boxes_by_page.setdefault(int(box["page"]), []).append(box)
+
+    reader = PdfReader(io.BytesIO(data), strict=False)
+    if not reader.pages:
+        raise ValueError("Uploaded file was empty")
+    keep = [i for i in range(len(reader.pages)) if i not in drop]
+    if not keep:
+        raise ValueError("You can't remove every page of a PDF")
+
+    writer = PdfWriter()
+    for index in keep:
+        page = reader.pages[index]
+        try:
+            page.transfer_rotation_to_content()
+        except Exception:
+            pass
+        width = float(page.mediabox.width)
+        height = float(page.mediabox.height)
+        if width <= 1 or height <= 1:
+            writer.add_page(page)
+            continue
+        overlay = PdfReader(
+            io.BytesIO(_overlay_pdf(width, height, lines, boxes_by_page.get(index, []), footer_png))
+        )
+        page.merge_page(overlay.pages[0])
+        writer.add_page(page)
+    out = io.BytesIO()
+    writer.write(out)
+    stamped = out.getvalue()
+    logger.info(
+        "Stamped %.1f MB without MuPDF (%s white-out, %s page(s) removed)",
+        len(data) / 1e6,
+        len(whiteouts or []),
+        len(drop & set(range(len(reader.pages)))),
+    )
+    return stamped
+
+
+# ---------------------------------------------------------------------------
 # Main entry point
 # ---------------------------------------------------------------------------
 def _pdf_file_ok(path: str) -> bool:
@@ -700,15 +811,11 @@ def _run_stamp_child(data: bytes, job: dict, safe: bool) -> bytes:
             with open(dst, "rb") as handle:
                 return handle.read()
         err = (proc.stderr or b"").decode("utf-8", "replace").strip()
-        crashed = (
-            proc.returncode in (134, 139, 245, -6, -11)
-            or (proc.returncode is not None and proc.returncode < 0)
-            or "corrupted unsorted chunks" in err
-            or "segfault" in err.lower()
-        )
-        if crashed:
-            raise MemoryError("native crash")
-        raise RuntimeError(err[-400] or f"Processing failed ({proc.returncode})")
+        logger.warning("Stamp worker exited %s: %s", proc.returncode, (err or "no stderr")[-300:])
+        if err.startswith("ValueError:"):
+            raise ValueError(err.split(":", 1)[1].strip())
+        # Exit 1 is also how an abort is reported after the worker catches SIGABRT.
+        raise MemoryError(err[-300] or "native crash")
 
 
 def _stamp_isolated(
@@ -730,10 +837,11 @@ def _stamp_isolated(
         logger.warning("PDF engine crashed; retrying with cover-only white-out")
         try:
             return _run_stamp_child(data, job, safe=True)
-        except MemoryError as exc:
-            raise RuntimeError(
-                "This PDF crashed the processor. Export it again from the original program and retry."
-            ) from exc
+        except MemoryError:
+            logger.warning("MuPDF aborted on this PDF; stamping with the backup tool")
+            return _stamp_without_mupdf(
+                data, project_folder_path, include_footer, whiteouts, delete_pages
+            )
 
 
 def process_pdf_bytes(
