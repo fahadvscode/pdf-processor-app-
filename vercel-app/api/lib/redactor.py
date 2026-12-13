@@ -4,6 +4,8 @@ Adds watermark and footer to every page. No content removal.
 Extracted from ai_enhanced_redactor.py — no Streamlit dependency.
 """
 
+from __future__ import annotations
+
 import io
 import os
 import sys
@@ -14,11 +16,31 @@ import requests
 from pathlib import Path
 from typing import List, Tuple, Optional
 
-import fitz  # PyMuPDF
 from PIL import Image, ImageOps
 
 logger = logging.getLogger("redactor")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+
+
+class _LazyFitz:
+    """Load PyMuPDF only when a stamp actually runs in this process.
+
+    The request handler launches a child for stamping. If this process has
+    already loaded MuPDF, forking that child can corrupt the heap and abort
+    the request after a successful stamp (seen as "free(): corrupted unsorted chunks").
+    """
+
+    _mod = None
+
+    def __getattr__(self, name: str):
+        mod = object.__getattribute__(self, "_mod")
+        if mod is None:
+            import fitz as mod
+            object.__setattr__(self, "_mod", mod)
+        return getattr(mod, name)
+
+
+fitz = _LazyFitz()
 
 # ---------------------------------------------------------------------------
 # Branding configuration
@@ -118,17 +140,17 @@ def _font_candidates() -> List[str]:
     return candidates
 
 
-_FONT: Optional[fitz.Font] = None
+_FONT = None
 
 
-def _load_font() -> fitz.Font:
+def _load_font():
     global _FONT
     if _FONT is None:
         _FONT = _find_font()
     return _FONT
 
 
-def _find_font() -> fitz.Font:
+def _find_font():
     for path in _font_candidates():
         if not path or not os.path.isfile(path):
             continue
@@ -147,7 +169,7 @@ def _watermark_lines(text: str) -> List[str]:
     return [ln.strip() for ln in text.replace("\r\n", "\n").split("\n") if ln.strip()]
 
 
-def _apply_watermark(page: fitz.Page, text: str, opacity: float, angle_deg: float):
+def _apply_watermark(page, text: str, opacity: float, angle_deg: float):
     lines = _watermark_lines(text)
     if not lines:
         return
@@ -181,7 +203,7 @@ def _footer_pixel_size(footer_png: bytes) -> Tuple[int, int]:
     return size
 
 
-def _insert_footer(page: fitz.Page, footer_png: Optional[bytes]):
+def _insert_footer(page, footer_png: Optional[bytes]):
     if not footer_png:
         return
     try:
@@ -372,7 +394,7 @@ def parse_delete_pages(raw) -> List[int]:
     return sorted(pages)
 
 
-def _delete_pages(doc: fitz.Document, pages: List[int]) -> int:
+def _delete_pages(doc, pages: List[int]) -> int:
     drop = {p for p in pages if p < doc.page_count}
     if not drop:
         return 0
@@ -383,7 +405,24 @@ def _delete_pages(doc: fitz.Document, pages: List[int]) -> int:
     return len(drop)
 
 
-def _apply_whiteouts(doc: fitz.Document, whiteouts: List[dict]) -> int:
+def _sanitize_pdf(data: bytes) -> bytes:
+    """Rewrite through pikepdf so MuPDF gets a clean file. Pricing packages from
+    Excel/marketing tools often crash MuPDF on close without this."""
+    try:
+        import pikepdf
+
+        out = io.BytesIO()
+        with pikepdf.open(io.BytesIO(data), attempt_recovery=True) as pdf:
+            pdf.save(out, recompress_flate=False)
+        cleaned = out.getvalue()
+        if len(cleaned) > 100 and cleaned[:5] == b"%PDF-":
+            return cleaned
+    except Exception as exc:
+        logger.warning("PDF sanitize skipped: %s", exc)
+    return data
+
+
+def _apply_whiteouts(doc, whiteouts: List[dict]) -> int:
     by_page = {}
     for box in whiteouts:
         by_page.setdefault(box["page"], []).append(box)
@@ -434,7 +473,8 @@ def _stamp_pdf(
     delete_pages: Optional[List[int]] = None,
 ) -> bytes:
     """Everything happens in memory; the server's temporary disk is too small for site plans."""
-    doc = fitz.open(stream=data, filetype="pdf")
+    source = _sanitize_pdf(data)
+    doc = fitz.open(stream=source, filetype="pdf")
     try:
         # Box page numbers refer to the original pages, so white out before deleting.
         if whiteouts:
@@ -455,7 +495,7 @@ def _stamp_pdf(
         # Recompressing a large package is what blows the memory cap. Modest
         # files can be compressed; content streams only, images stay as they are.
         rewrite = bool(whiteouts or removed)
-        deflate = (not rewrite) and len(data) <= 25_000_000
+        deflate = (not rewrite) and len(source) <= 25_000_000
         return doc.tobytes(
             garbage=1 if rewrite else 0,
             deflate=deflate,
@@ -463,9 +503,13 @@ def _stamp_pdf(
             deflate_fonts=False,
         )
     finally:
-        doc.close()
+        # close() aborts on some marketing PDFs after a good tobytes(). Never
+        # let teardown hide a successful stamp; the worker also os._exit(0).
+        try:
+            doc.close()
+        except Exception:
+            pass
         del doc
-        gc.collect()
 
 
 # ---------------------------------------------------------------------------
@@ -608,6 +652,16 @@ def image_bytes_to_pdf(data: bytes) -> bytes:
 # ---------------------------------------------------------------------------
 # Main entry point
 # ---------------------------------------------------------------------------
+def _pdf_file_ok(path: str) -> bool:
+    try:
+        if not os.path.isfile(path) or os.path.getsize(path) < 100:
+            return False
+        with open(path, "rb") as handle:
+            return handle.read(5) == b"%PDF-"
+    except Exception:
+        return False
+
+
 def _run_stamp_child(data: bytes, job: dict, safe: bool) -> bytes:
     """Stamp in a child process. A native crash then fails this file, not the server."""
     import json
@@ -623,17 +677,35 @@ def _run_stamp_child(data: bytes, job: dict, safe: bool) -> bytes:
             handle.write(data)
         payload = dict(job)
         payload.update({"src": src, "dst": dst, "api_dir": api_dir, "safe": safe})
+        env = os.environ.copy()
+        env["PDF_STAMP_WORKER"] = "1"
+        if safe:
+            env["PDF_SAFE_WHITEOUT"] = "1"
         proc = subprocess.run(
             [sys.executable, worker, json.dumps(payload)],
             capture_output=True,
             timeout=300,
-            env=os.environ.copy(),
+            env=env,
+            start_new_session=True,
         )
-        if proc.returncode == 0 and os.path.isfile(dst):
+        # MuPDF often aborts while exiting AFTER writing a good file. Keep it.
+        if _pdf_file_ok(dst):
+            if proc.returncode not in (0, None):
+                err = (proc.stderr or b"").decode("utf-8", "replace").strip()
+                logger.warning(
+                    "Stamp worker exited %s after writing a PDF (%s); keeping the file",
+                    proc.returncode,
+                    err[-120:] if err else "no stderr",
+                )
             with open(dst, "rb") as handle:
                 return handle.read()
         err = (proc.stderr or b"").decode("utf-8", "replace").strip()
-        crashed = proc.returncode in (139, -11, 245) or proc.returncode < 0
+        crashed = (
+            proc.returncode in (134, 139, 245, -6, -11)
+            or (proc.returncode is not None and proc.returncode < 0)
+            or "corrupted unsorted chunks" in err
+            or "segfault" in err.lower()
+        )
         if crashed:
             raise MemoryError("native crash")
         raise RuntimeError(err[-400] or f"Processing failed ({proc.returncode})")
@@ -658,10 +730,10 @@ def _stamp_isolated(
         logger.warning("PDF engine crashed; retrying with cover-only white-out")
         try:
             return _run_stamp_child(data, job, safe=True)
-        except MemoryError:
+        except MemoryError as exc:
             raise RuntimeError(
                 "This PDF crashed the processor. Export it again from the original program and retry."
-            )
+            ) from exc
 
 
 def process_pdf_bytes(

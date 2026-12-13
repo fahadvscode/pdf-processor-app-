@@ -384,10 +384,10 @@ export default function Home() {
     };
 
     // One request per file covers every branding, so a large PDF is downloaded
-    // once. Small files run a few at a time. A big file runs alone so it gets
-    // the whole memory budget instead of three copies competing.
+    // once. Files run one at a time so a crash in the PDF engine cannot take
+    // down several uploads that were sharing the server.
     const brandingNames = selectedBrandings.map((b) => b.name);
-    const concurrency = files.some((f) => f.size > 8_000_000) ? 1 : Math.min(3, files.length);
+    const concurrency = 1;
 
     const runFile = async (file: UploadFile, index: number) => {
       const key = fileKey(file);

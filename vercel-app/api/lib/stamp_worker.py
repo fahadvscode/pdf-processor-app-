@@ -27,6 +27,11 @@ def main() -> None:
     )
     with open(job["dst"], "wb") as handle:
         handle.write(out)
+        handle.flush()
+        os.fsync(handle.fileno())
+    # MuPDF teardown aborts on some pricing packages after a good write.
+    # Exit without running destructors so the parent can keep the file.
+    os._exit(0)
 
 
 if __name__ == "__main__":
@@ -34,4 +39,5 @@ if __name__ == "__main__":
         main()
     except Exception as exc:
         print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
-        sys.exit(1)
+        sys.stderr.flush()
+        os._exit(1)
