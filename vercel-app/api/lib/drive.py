@@ -96,6 +96,39 @@ def get_all_projects() -> List[Dict]:
     return unique
 
 
+JAY_BRANDING_NAME = "Jay Taank Real Estate"
+
+
+def _is_jay_branding(name: str) -> bool:
+    compact = "".join(ch.lower() for ch in (name or "") if ch.isalnum())
+    return "taank" in compact
+
+
+def _ensure_jay_branding(svc, project_id: str, brandings: List[Dict]) -> List[Dict]:
+    """Show Jay Taank even when the project folder has not been created yet.
+
+    File-type folders are copied from another branding in the same project so
+    the new brand can use the same Floor Plans / Price list choices.
+    """
+    if any(_is_jay_branding(b.get("name") or "") for b in brandings):
+        return brandings
+    try:
+        folder_id = find_or_create_folder(svc, project_id, JAY_BRANDING_NAME)
+        source_types: List[str] = []
+        for branding in brandings:
+            source_types = get_file_types(branding["id"])
+            if source_types:
+                break
+        if source_types:
+            raw_id = find_or_create_folder(svc, folder_id, "Raw")
+            for file_type in source_types:
+                find_or_create_folder(svc, raw_id, file_type)
+        brandings.append({"id": folder_id, "name": JAY_BRANDING_NAME})
+    except Exception as exc:
+        logger.warning("Could not add Jay Taank branding folder: %s", exc)
+    return brandings
+
+
 def get_brandings(project_id: str) -> List[Dict]:
     svc = _build_service()
     brandings: List[Dict] = []
@@ -116,6 +149,7 @@ def get_brandings(project_id: str) -> List[Dict]:
         page_token = results.get("nextPageToken")
         if not page_token:
             break
+    brandings = _ensure_jay_branding(svc, project_id, brandings)
     brandings.sort(key=lambda x: x["name"].lower())
     return brandings
 
@@ -226,6 +260,34 @@ def trash_files(svc, folder_id: str) -> Dict:
     return {"deleted": deleted, "skipped": skipped}
 
 
+def _borrow_project_folder_name(project_folder: str, branding_folder: str) -> Optional[str]:
+    """Find the project-name folder used by another branding in this output project."""
+    siblings = _retry(
+        lambda: _build_service().files().list(
+            q=f"'{project_folder}' in parents and trashed=false and mimeType='application/vnd.google-apps.folder'",
+            fields="files(id, name)",
+            pageSize=20,
+        ).execute(),
+        "list output brandings",
+    )
+    for sibling in siblings.get("files", []):
+        if sibling.get("id") == branding_folder:
+            continue
+        children = _retry(
+            lambda sid=sibling["id"]: _build_service().files().list(
+                q=f"'{sid}' in parents and trashed=false and mimeType='application/vnd.google-apps.folder'",
+                fields="files(id, name)",
+                pageSize=10,
+            ).execute(),
+            "list branding folders",
+        )
+        for child in children.get("files", []):
+            name = child.get("name") or ""
+            if name and name not in ("Raw", "AI data"):
+                return name
+    return None
+
+
 def resolve_destination(project_name: str, branding_name: str, file_type: str):
     svc = _build_service()
     project_folder = find_or_create_folder(svc, DRIVE_OUTPUT_FOLDER_ID, project_name)
@@ -246,7 +308,13 @@ def resolve_destination(project_name: str, branding_name: str, file_type: str):
             clean_project_name = folder["name"]
             break
     if not project_name_folder:
-        raise RuntimeError(f"No project name folder under {branding_name}")
+        # A newly added branding has no project-name folder yet. Reuse the name
+        # the other brandings in this project already use.
+        borrowed = _borrow_project_folder_name(project_folder, branding_folder)
+        if not borrowed:
+            raise RuntimeError(f"No project name folder under {branding_name}")
+        project_name_folder = {"id": find_or_create_folder(svc, branding_folder, borrowed)}
+        clean_project_name = borrowed
     file_type_id = find_or_create_folder(svc, project_name_folder["id"], file_type)
     return {
         "svc": svc,

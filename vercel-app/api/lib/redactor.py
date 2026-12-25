@@ -56,6 +56,10 @@ GTA_LOWRISE_WATERMARK_TEXT = "GTA Lowrise\n(289) 536-9724"
 GTA_LOWRISE_FOOTER_IMAGE_URL = "https://images.preconfactory.com/storage/v1/object/public/rental-documents/1794798498507_0_gta_lowrise_footer.png"
 GTA_LOWRISE_FOOTER_LOCAL_PATH = Path(__file__).resolve().parent.parent.parent / "assets" / "gta_lowrise_footer.png"
 
+JAY_TAANK_WATERMARK_TEXT = "Jay Taank Real Estate\n(289) 536-9724"
+JAY_TAANK_FOOTER_IMAGE_URL = "https://images.preconfactory.com/storage/v1/object/public/rental-documents/1798218503062_0_Jay_Taank_footer.png"
+JAY_TAANK_FOOTER_LOCAL_PATH = Path(__file__).resolve().parent.parent.parent / "assets" / "jay_taank_footer.png"
+
 WATERMARK_OPACITY = 0.30
 WATERMARK_ANGLE_DEGREES = 35
 WATERMARK_FONT_FRACTION_OF_MIN_SIDE = 0.14
@@ -75,12 +79,19 @@ def _is_fahad(path: str) -> bool:
     return "fahad" in lower or compact.startswith("fj")
 
 
+def _is_jay_taank(path: str) -> bool:
+    name = (path or "").split("/")[0]
+    return "taank" in _normalize(name)
+
+
 def _get_branding_config(project_folder_path: str):
     folder_path_lower = project_folder_path.lower()
     if "gta" in folder_path_lower and "lowrise" in folder_path_lower:
         return GTA_LOWRISE_WATERMARK_TEXT, GTA_LOWRISE_FOOTER_IMAGE_URL
     if _is_fahad(project_folder_path):
         return FAHAD_WATERMARK_TEXT, FAHAD_FOOTER_IMAGE_URL
+    if _is_jay_taank(project_folder_path):
+        return JAY_TAANK_WATERMARK_TEXT, JAY_TAANK_FOOTER_IMAGE_URL
     return DEFAULT_WATERMARK_TEXT, DEFAULT_FOOTER_IMAGE_URL
 
 
@@ -122,6 +133,8 @@ def _read_footer_bytes(watermark_text: str, footer_image_url: str) -> Optional[b
         return FAHAD_FOOTER_LOCAL_PATH.read_bytes()
     if watermark_text == GTA_LOWRISE_WATERMARK_TEXT and GTA_LOWRISE_FOOTER_LOCAL_PATH.exists():
         return GTA_LOWRISE_FOOTER_LOCAL_PATH.read_bytes()
+    if watermark_text == JAY_TAANK_WATERMARK_TEXT and JAY_TAANK_FOOTER_LOCAL_PATH.exists():
+        return JAY_TAANK_FOOTER_LOCAL_PATH.read_bytes()
     return _download_image_bytes(footer_image_url)
 
 
@@ -178,6 +191,12 @@ def _apply_watermark(page, text: str, opacity: float, angle_deg: float):
     w, h = rect.width, rect.height
     cx, cy = w / 2.0, h / 2.0
     fontsize = max(24.0, min(w, h) * float(WATERMARK_FONT_FRACTION_OF_MIN_SIDE))
+    # A long brand name must stay on the page. Shrink only when the line is wider
+    # than the shorter side; the existing shorter names are unchanged.
+    longest = max((font.text_length(line, fontsize) for line in lines), default=0.0)
+    limit = min(w, h) * 0.90
+    if longest > limit > 0:
+        fontsize = max(16.0, fontsize * (limit / longest))
     asc, desc = font.ascender, font.descender
     line_height = fontsize * (asc - desc) if (asc > desc and (asc - desc) > 0.01) else fontsize * 1.2
     span = (len(lines) - 1) * line_height
@@ -691,6 +710,10 @@ def _overlay_pdf(width: float, height: float, lines: List[str], boxes: List[dict
             logger.warning("Backup footer skipped: %s", exc)
     if lines:
         fontsize = max(24.0, min(width, height) * float(WATERMARK_FONT_FRACTION_OF_MIN_SIDE))
+        longest = max((c.stringWidth(line, "Helvetica-Bold", fontsize) for line in lines), default=0.0)
+        limit = min(width, height) * 0.90
+        if longest > limit > 0:
+            fontsize = max(16.0, fontsize * (limit / longest))
         c.saveState()
         c.setFillColor(Color(0, 0, 0, alpha=WATERMARK_OPACITY))
         c.translate(width / 2.0, height / 2.0)

@@ -90,6 +90,10 @@ GTA_LOWRISE_WATERMARK_TEXT = 'GTA Lowrise\n(289) 536-9724'
 GTA_LOWRISE_FOOTER_IMAGE_URL = 'https://images.preconfactory.com/storage/v1/object/public/rental-documents/1794798498507_0_gta_lowrise_footer.png'
 GTA_LOWRISE_FOOTER_LOCAL_PATH = Path(__file__).resolve().parent / 'assets' / 'gta_lowrise_footer.png'
 
+JAY_TAANK_WATERMARK_TEXT = "Jay Taank Real Estate\n(289) 536-9724"
+JAY_TAANK_FOOTER_IMAGE_URL = "https://images.preconfactory.com/storage/v1/object/public/rental-documents/1798218503062_0_Jay_Taank_footer.png"
+JAY_TAANK_FOOTER_LOCAL_PATH = Path(__file__).resolve().parent / 'assets' / 'jay_taank_footer.png'
+
 # Common watermark settings
 WATERMARK_OPACITY = 0.30  # Light and subtle like a typical watermark
 WATERMARK_ANGLE_DEGREES = 35
@@ -1202,6 +1206,11 @@ def _get_branding_config(project_folder_path: str) -> Tuple[str, str]:
         )
         return FAHAD_WATERMARK_TEXT, FAHAD_FOOTER_IMAGE_URL
     
+    branding_name = (project_folder_path or '').split('/')[0]
+    if 'taank' in _normalize_branding_text(branding_name):
+        logger.info("Using Jay Taank branding for project folder")
+        return JAY_TAANK_WATERMARK_TEXT, JAY_TAANK_FOOTER_IMAGE_URL
+
     # Default to Precon Factory branding
     logger.info("Using Precon Factory branding for project folder")
     return DEFAULT_WATERMARK_TEXT, DEFAULT_FOOTER_IMAGE_URL
@@ -1232,6 +1241,9 @@ def _load_footer_bytes(watermark_text: str, footer_image_url: str) -> Optional[b
     if watermark_text == GTA_LOWRISE_WATERMARK_TEXT and GTA_LOWRISE_FOOTER_LOCAL_PATH.exists():
         logger.info("Loading GTA Lowrise footer from %s", GTA_LOWRISE_FOOTER_LOCAL_PATH)
         return GTA_LOWRISE_FOOTER_LOCAL_PATH.read_bytes()
+    if watermark_text == JAY_TAANK_WATERMARK_TEXT and JAY_TAANK_FOOTER_LOCAL_PATH.exists():
+        logger.info("Loading Jay Taank footer from %s", JAY_TAANK_FOOTER_LOCAL_PATH)
+        return JAY_TAANK_FOOTER_LOCAL_PATH.read_bytes()
     return _download_image_bytes(footer_image_url)
 
 
